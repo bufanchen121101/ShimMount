@@ -17,6 +17,24 @@ ShimMount 最初是 [Axter](https://github.com/axeron)（AxManager 的分支）�
 
 ---
 
+## 🆕 2026-12 更新（v0.2.0，对应 Axter 1.5.0/1.6.0 开发线）
+
+- **引擎部署改 stdin**：`cat > ENGINE.tmp` → `[ -s ]` 校验 → `cmp -s`→`chmod && mv` 原子替换；
+  不再经 `getExternalFilesDir()`（Android 11+/14+ 的 shell 读不到 `Android/data`），失败不留 0 字节引擎。
+- **settings 回读校验**（25 号修复）：`first_time()` 写 `default` 后**回读**校验，失败不记 keys 且返回非 0 → wrapper 退回影子写；
+  `sm_del` 还原后同样回读，失败保留 keys 并打 stderr；`defval()` 改为按字段 awk 取 `default:`（容忍 OEM 缺 `defaultSystemSet`）。
+- **自动规则加固**（24 号）：`sm_auto_rules` 递归扫模块所有 `*.sh`（不再只 4 个固定名）；新扫为空且旧缓存非空 → 保留旧缓存；
+  新规则为空不覆盖旧 map。
+- **保留 customize.sh**、**「恢复」重跑安装脚本**（24·A/C）。
+- **安装期自愈**：`functions.sh` 按 sha256 与 APK assets 比对，被 overlay 掏空时自动补写。
+- **文件真写模式**（`AXM_WRITE=real`，21 号）：`libaxmmap.so` 真写真实文件 + `files/<id>.list`（A/M/D）+ `backup/<id>/`，
+  卸载按清单还原；未设该变量时仍是 overlay 语义。
+- **LinkMount（数值账本）**：见 [`docs/linkmount.md`](docs/linkmount.md)；
+  v5（1.6.0）把规则来源（自动扫描）与命令层（cmd 包装器）借给 LinkMount：auto 路径在 FUSE 上「只登记」不建链不备份。
+- **模块包格式**：见 [`docs/module-format.md`](docs/module-format.md)。
+
+---
+
 ## 它解决什么问题
 
 普通 zip 模块的 `customize.sh` / `service.sh` / `action.sh` 会做三类事情：
@@ -208,6 +226,9 @@ docs/
   file-snapshot.md                 文件「真写+快照」备选方案
   settings-limits-and-pm.md        settings 的限制/代价 + pm 方案
   integration-plan.md              接入 Axter 的改动方案（v3）
+  linkmount.md                     LinkMount 数值账本（v4/v5）实现与限制
+  module-format.md                 模块包格式 / 规则来源 / 注入环境
+linkmount                          LinkMount 引擎脚本（v5，1.6.0 版）
 ```
 
 ---

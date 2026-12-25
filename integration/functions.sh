@@ -332,6 +332,7 @@ install_plugin() {
     AXERONDIR="$AXERONDIR" AXERONBIN="$AXERONBIN" AXERONVER="$AXERONVER" \
     ZIPFILE="$ZIPFILE" BUSYBOX="$BUSYBOX" \
     LD_PRELOAD="$_SM_SO" AXM_MAP="$_SM_MAP" AXM_BINDER_MAP="$_SM_BINDER" \
+    AXM_WRITE="real" \
     AXM_ID="$MODID" AXM_RULES="$_SM_DIR/rules" AXM_ENGINE="$_SM_ENGINE" \
     PATH="$_SM_BIN:$PATH" \
     /system/bin/sh -c '. "$1"; . "$2"' sh "$AXERONDIR/bin/functions.sh" "$MODPATH/customize.sh"
@@ -348,8 +349,11 @@ install_plugin() {
     unset LD_PRELOAD AXM_MAP AXM_BINDER_MAP
   fi
   
+  # 【方案24·A】不再删除 customize.sh：sm_auto_rules 恢复/重装时还要扫它里面的
+  # 可写区路径（删了以后 rules/<id>.map 会写出 0 字节 → 卸载恢复失效），
+  # 卡片「恢复」也要重跑它（方案24·C）。
   rm -rf \
-  "$MODPATH"/system/placeholder "$MODPATH"/customize.sh \
+  "$MODPATH"/system/placeholder \
   "$MODPATH"/README.md "$MODPATH"/.git*
   rmdir "$MODPATH" 2>/dev/null
   

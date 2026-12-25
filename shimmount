@@ -45,18 +45,49 @@ SM_MODULES=$SM/modules
 SM_ENABLED=$SM/enabled
 
 # shimmount so <path>
-#   落地注入库（App 侧已按所选架构把 .so 放到暂存区，这里只做搬入）
+#   落地注入库（路径方式，供 adb shell / 有权限环境使用）
+#
+#   【14+ 缺组 shell】shell 读不到 Android/data 暂存时 cp 会失败；这里先判空、
+#   再 `cp` 到 .tmp、判非空后才 mv，任何一步失败都返回非 0（绝不留下 0 字节库）。
 sm_so() {
   src=$1
   [ -n "$src" ] || die "usage: shimmount.sh so <path>"
   [ -f "$src" ] || die "not found: $src"
+  [ -r "$src" ] || die "not readable: $src"
+  [ -s "$src" ] || die "empty .so: $src"
   mkdir -p "$SM" || die "cannot create $SM"
+  rm -f "$SM_SO.tmp" 2>/dev/null
   cp -f "$src" "$SM_SO.tmp" 2>/dev/null || die "copy failed: $src"
-  mv -f "$SM_SO.tmp" "$SM_SO" || die "move failed: $SM_SO"
+  [ -s "$SM_SO.tmp" ] || { rm -f "$SM_SO.tmp" 2>/dev/null; die "copy failed (empty): $src"; }
+  mv -f "$SM_SO.tmp" "$SM_SO" || { rm -f "$SM_SO.tmp" 2>/dev/null; die "move failed: $SM_SO"; }
   chmod 644 "$SM_SO" 2>/dev/null
+  [ -s "$SM_SO" ] || die "so empty after move: $SM_SO"
   echo "so: $SM_SO ($(wc -c < "$SM_SO" | tr -d ' ') bytes)"
   # 注意：选库只落 .so。命令层（bin/cmd）留到真正开启（shimmount on）时再生成，
   # 否则「只在设置里选过库、开关没开」也会在 PATH 里留下包装器。
+}
+
+# shimmount so-stdin [<expected-bytes>]
+#   落地注入库（stdin 方式）：App 把 assets / SAF 的 .so 字节经 PrivilegeRouter 的
+#   stdin 管道喂进来，shell 自己 `cat > $SM_SO.tmp`。
+#   【为什么】Android 14+ 缺 ext_data_rw/sdcard_rw 组的 shell 读不到 Android/data 暂存，
+#   走 stdin 与文件权限无关；失败（写不进 / 空字节 / 字节数不符）一律非 0，
+#   由 App 把 stderr 带到 UI。
+sm_so_stdin() {
+  want=$1
+  mkdir -p "$SM" || die "cannot create $SM"
+  rm -f "$SM_SO.tmp" 2>/dev/null
+  cat > "$SM_SO.tmp" 2>/dev/null || { rm -f "$SM_SO.tmp" 2>/dev/null; die "stdin write failed"; }
+  [ -s "$SM_SO.tmp" ] || { rm -f "$SM_SO.tmp" 2>/dev/null; die "empty .so (stdin)"; }
+  if [ -n "$want" ]; then
+    got=$(wc -c < "$SM_SO.tmp" | tr -d ' ')
+    [ "$got" = "$want" ] || { rm -f "$SM_SO.tmp" 2>/dev/null; die "short .so (stdin): got $got want $want"; }
+  fi
+  chmod 644 "$SM_SO.tmp" 2>/dev/null
+  mv -f "$SM_SO.tmp" "$SM_SO" || { rm -f "$SM_SO.tmp" 2>/dev/null; die "move failed: $SM_SO"; }
+  chmod 644 "$SM_SO" 2>/dev/null
+  [ -s "$SM_SO" ] || die "so empty after move: $SM_SO"
+  echo "so: $SM_SO ($(wc -c < "$SM_SO" | tr -d ' ') bytes)"
 }
 # shimmount bin —— 落盘命令层：PATH 前置的 cmd 包装器
 #
@@ -103,20 +134,27 @@ dline() {   # $1=ns  $2=key  → 该 key 在 dumpsys 对应节里的整行
     /^[A-Z]+ SETTINGS/ { insec = ($0 == sec); next }
     insec && index($0, " " k) { print; exit }'
 }
-defval() {  # $1=ns  $2=key  → default 列的值
-  dline "$1" "$2" | sed -n 's/.* default:\(.*\) defaultSystemSet:.*/\1/p'
+defval() {  # $1=ns  $2=key  → default 列的值（按字段取，OEM 少了 defaultSystemSet 也能取到）
+  dline "$1" "$2" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^default:/) {print substr($i,9); exit}}'
 }
-first_time() {  # 本次安装第一次写该 key 时，把「原值」写进 default 列
+first_time() {  # 第一次写该 key 时把「原值」写进 default 列；返回非 0 = 原值没存住
   kl=$RULES/$ID.keys
   grep -qxF "$1/$2" "$kl" 2>/dev/null && return 0
-  mkdir -p "$RULES" 2>/dev/null
-  old=$(/system/bin/cmd settings get "$1" "$2" 2>/dev/null); [ -z "$old" ] && old=null
-  if [ "$old" = "null" ]; then
-    /system/bin/cmd settings put "$1" "$2" "__AXM_ABSENT__" default >/dev/null 2>&1
-  else
-    /system/bin/cmd settings put "$1" "$2" "$old" default >/dev/null 2>&1
+  mkdir -p "$RULES" 2>/dev/null || return 1
+  # 读原值失败（get 非 0 / 无输出）不能当 null，否则会把「原本不存在」记错
+  old=$(/system/bin/cmd settings get "$1" "$2" 2>/dev/null) || {
+    echo "cmd-wrapper: settings get failed for $1/$2 (default not saved)" >&2; return 1; }
+  [ -z "$old" ] && old=null
+  if [ "$old" = "null" ]; then want=__AXM_ABSENT__; else want=$old; fi
+  /system/bin/cmd settings put "$1" "$2" "$want" default >/dev/null 2>&1
+  # 写后回读校验：没存住就不记 keys（否则卸载时会误以为有原值可还原）
+  got=$(defval "$1" "$2")
+  if [ "$got" != "$want" ]; then
+    echo "cmd-wrapper: default not saved for $1/$2 (want=$want got=${got:-empty})" >&2
+    return 1
   fi
   echo "$1/$2" >> "$kl"
+  return 0
 }
 
 # ---- 影子写：不落 system_server，只写模块自己的规则文件 ----
@@ -174,8 +212,12 @@ if [ -n "$ID" ]; then
           ns=$3; key=$4; val=$5
           case "$ns" in
             secure|global)
-              first_time "$ns" "$key"                     # 原值 → default 列
-              /system/bin/cmd settings put "$ns" "$key" "$val" >/dev/null 2>&1  # 真写
+              if first_time "$ns" "$key"; then            # 原值 → default 列（写后回读校验过）
+                /system/bin/cmd settings put "$ns" "$key" "$val" >/dev/null 2>&1  # 真写
+              else
+                # 原值没存住（dumpsys/default 列不可用 / 厂商忽略写）→ 不真写，退回影子，保证卸载可恢复
+                rule_set "$3" "$4" "$5"
+              fi
               exit 0 ;;
             *) rule_set "$3" "$4" "$5" && exit 0 ;;       # system 不支持 default，退回影子
           esac
@@ -185,8 +227,11 @@ if [ -n "$ID" ]; then
           ns=$3; key=$4
           case "$ns" in
             secure|global)
-              first_time "$ns" "$key"
-              /system/bin/cmd settings put "$ns" "$key" "__AXM_DEL__" >/dev/null 2>&1
+              if first_time "$ns" "$key"; then
+                /system/bin/cmd settings put "$ns" "$key" "__AXM_DEL__" >/dev/null 2>&1
+              else
+                rule_del "$3" "$4"
+              fi
               exit 0 ;;
             *) rule_del "$3" "$4" && exit 0 ;;
           esac
@@ -364,8 +409,11 @@ sm_off() {
 #   每次都重建（不缓存结果），避免旧版本的垃圾规则被一直沿用。
 sm_auto_rules() {
   a_dir=$1; a_cache=$2
-  printf '#v3\n' > "$a_cache"
-  for a_s in "$a_dir/customize.sh" "$a_dir/action.sh" "$a_dir/service.sh" "$a_dir/post-fs-data.sh"; do
+  # 【方案24·B3】先写临时文件，最后再决定是否覆盖旧缓存（新扫为空 & 旧缓存有路径 → 保留旧缓存）。
+  a_new=$a_cache.new.$$
+  printf '#v3\n' > "$a_new"
+  # 【方案24·B2】扫模块目录下所有 *.sh（不只 4 个固定名字）。
+  for a_s in "$a_dir"/*.sh; do
     [ -f "$a_s" ] || continue
     grep -oE "/storage/emulated/0/[^[:space:]\"';,)]*|/sdcard/[^[:space:]\"';,)]*|/data/media/0/[^[:space:]\"';,)]*" "$a_s" 2>/dev/null | while read -r a_p; do
       [ -n "$a_p" ] || continue
@@ -384,11 +432,19 @@ sm_auto_rules() {
         *.*) mkdir -p "$a_dir/overlay$(dirname "$a_p")" 2>/dev/null ;;
         *)   mkdir -p "$a_dir/overlay$a_p" 2>/dev/null ;;
       esac
-      printf '%s|overlay%s\n' "$a_p" "$a_p" >> "$a_cache"
+      printf '%s|overlay%s\n' "$a_p" "$a_p" >> "$a_new"
     done
   done
-  { head -n 1 "$a_cache"; tail -n +2 "$a_cache" 2>/dev/null | sort -u; } > "$a_cache.s" 2>/dev/null \
-    && mv -f "$a_cache.s" "$a_cache"
+  { head -n 1 "$a_new"; tail -n +2 "$a_new" 2>/dev/null | sort -u; } > "$a_new.s" 2>/dev/null
+  a_nn=$(grep -c . "$a_new.s" 2>/dev/null); a_nn=${a_nn:-0}
+  a_no=0; [ -f "$a_cache" ] && a_no=$(grep -c . "$a_cache" 2>/dev/null); a_no=${a_no:-0}
+  if [ "$a_nn" -le 1 ] && [ "$a_no" -gt 1 ]; then
+    # 重扫为空 & 旧缓存有路径 → 保留旧缓存（兼容 customize.sh 已被旧版本删掉的模块）
+    rm -f "$a_new" "$a_new.s"
+    echo "  auto-map keep old cache ($((a_no-1)) path(s)) <- $a_dir" >&2
+  else
+    mv -f "$a_new.s" "$a_cache"; rm -f "$a_new"
+  fi
   a_n=$(grep -c . "$a_cache" 2>/dev/null); a_n=${a_n:-0}
   [ "$a_n" -gt 1 ] && echo "  auto-map $((a_n-1)) path(s) <- $a_dir" >&2
   return 0
@@ -399,7 +455,10 @@ sm_add() {
   [ -f "$SM_ENABLED" ] || die "shimmount is off (run: shimmount.sh on)"
   mkdir -p "$SM_RULES" || die "cannot create $SM_RULES"
   out=$SM_RULES/$id.map
-  : > "$out"
+  # 【方案24·B1】不再直接清空旧 map：先写临时文件，新规则为 0 且旧 map 非空
+  # （customize.sh 被旧版本删掉 → sm_auto_rules 扫不到路径）时保留旧 map。
+  tmp=$out.new.$$
+  : > "$tmp"
   resolve_payload "$dir"
   if [ "$MF" != "/dev/null" ]; then
     # 注意：read 的变量名不能叫 dst —— mksh 没有 local，循环结束时会把
@@ -418,7 +477,7 @@ sm_add() {
           mount/*) [ -e "$dir/$r_rel" ] && r_src=$dir/$r_rel ;;
         esac
       fi
-      printf '%s %s\n' "$r_dst" "$r_src" >> "$out"
+      printf '%s %s\n' "$r_dst" "$r_src" >> "$tmp"
     done < "$MF"
   else
     # 没有映射清单：按脚本里出现的可写区路径建兜底规则（含替换侧目录预建），
@@ -428,8 +487,17 @@ sm_add() {
     while IFS='|' read -r a_t a_rel || [ -n "$a_t" ]; do
       case "$a_t" in ''|\#*) continue;; esac
       [ -n "$a_rel" ] || continue
-      printf '%s %s\n' "$a_t" "$dir/$a_rel" >> "$out"
+      printf '%s %s\n' "$a_t" "$dir/$a_rel" >> "$tmp"
     done < "$acache"
+  fi
+  # 【方案24·B1】决定是否替换旧 map：新规则为 0 且旧 map 非空 → 保留旧 map。
+  nnew=$(grep -c . "$tmp" 2>/dev/null); nnew=${nnew:-0}
+  nold=0; [ -f "$out" ] && nold=$(grep -c . "$out" 2>/dev/null); nold=${nold:-0}
+  if [ "$nnew" -eq 0 ] && [ "$nold" -gt 0 ]; then
+    rm -f "$tmp"
+    echo "  sm_add: keep old rules ($nold) for $id" >&2
+  else
+    mv -f "$tmp" "$out"
   fi
   # 【写方向 · 方案 §5.4】mp() 把「目标路径」整段换成「替换路径」后直接交给 libc，
   # 所以替换侧的父目录必须先存在：模块对一条**尚不存在**的目标路径写文件
@@ -473,8 +541,8 @@ dline() {   # $1=ns  $2=key  → 该 key 在 dumpsys 对应节里的整行
     /^[A-Z]+ SETTINGS/ { insec = ($0 == sec); next }
     insec && index($0, " " k) { print; exit }'
 }
-defval() {  # $1=ns  $2=key  → default 列的值
-  dline "$1" "$2" | sed -n 's/.* default:\(.*\) defaultSystemSet:.*/\1/p'
+defval() {  # $1=ns  $2=key  → default 列的值（按字段取，OEM 少了 defaultSystemSet 也能取到）
+  dline "$1" "$2" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^default:/) {print substr($i,9); exit}}'
 }
 
 # shimmount merge —— 把所有模块规则合并成一份生效表
@@ -516,6 +584,9 @@ sm_del() {
   # ① settings / pm：settings 按 default 列写回原值（哨兵 → delete）；pm 按记录的 1 bit 还原
   kl=$SM_RULES/$id.keys
   if [ -f "$kl" ]; then
+    kleft=$kl.keep.$$
+    : > "$kleft"
+    kfail=0
     while IFS= read -r kp; do
       [ -n "$kp" ] || continue
       case "$kp" in
@@ -532,13 +603,71 @@ sm_del() {
           ns=${kp%%/*}; key=${kp#*/}
           d=$(defval "$ns" "$key")
           case "$d" in
-            '')             : ;;
-            __AXM_ABSENT__) /system/bin/cmd settings delete "$ns" "$key" >/dev/null 2>&1 ;;
-            *)              /system/bin/cmd settings put "$ns" "$key" "$d" >/dev/null 2>&1 ;;
+            '')
+              # 取不到原值：不静默跳过，保留记录待重试（以前这里直接 continue，事后无从查）
+              echo "sm_del: no saved default for $ns/$key; keep record" >&2
+              echo "$kp" >> "$kleft"; kfail=1 ;;
+            __AXM_ABSENT__)
+              /system/bin/cmd settings delete "$ns" "$key" >/dev/null 2>&1
+              v=$(/system/bin/cmd settings get "$ns" "$key" 2>/dev/null)
+              if [ "$v" = "null" ]; then :
+              else
+                echo "sm_del: restore $ns/$key failed (got=${v:-?} want=null)" >&2
+                echo "$kp" >> "$kleft"; kfail=1
+              fi ;;
+            *)
+              /system/bin/cmd settings put "$ns" "$key" "$d" >/dev/null 2>&1
+              v=$(/system/bin/cmd settings get "$ns" "$key" 2>/dev/null)
+              if [ "$v" = "$d" ]; then :
+              else
+                echo "sm_del: restore $ns/$key failed (got=${v:-?} want=$d)" >&2
+                echo "$kp" >> "$kleft"; kfail=1
+              fi ;;
           esac ;;
       esac
     done < "$kl"
-    rm -f "$kl"
+    if [ "$kfail" = "0" ]; then
+      rm -f "$kl" "$kleft"
+    else
+      mv -f "$kleft" "$kl"
+      echo "sm_del: $id: settings restore incomplete; keys kept at $kl" >&2
+    fi
+  fi
+  # ② 文件真写清单（AXM_WRITE=real）：按 A/M/D 还原真实文件
+  #    A <path> 创建 → 卸载删掉；M <path> 修改 → 备份原文件 cp 回；D <path> 删除 → 备份 mv 回
+  #    清单 $SM/files/<id>.list 与备份目录 $SM/backup/<id>/<encoded> 由 .so 侧写入（C 侧用 syscall）。
+  fl=$SM/files/$id.list
+  if [ -f "$fl" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      flag=${line%% *}; path=${line#* }
+      [ -n "$path" ] || continue
+      enc=$(printf '%s' "$path" | sed 's#/#_#g')
+      bk=$SM/backup/$id/$enc
+      case "$flag" in
+        A)
+          # 文件直接删；目录（mkdir 创建）留到下面的倒序轮再 rmdir（先删子文件才删得掉）
+          if [ -d "$path" ] && [ ! -L "$path" ]; then :
+          else rm -f "$path" 2>/dev/null; fi ;;
+        M)
+          [ -f "$bk" ] && cp -f "$bk" "$path" 2>/dev/null ;;
+        D)
+          if [ -e "$bk" ] || [ -L "$bk" ]; then mv -f "$bk" "$path" 2>/dev/null
+          elif [ -d "$path" ] || [ -e "$path" ]; then : ; else mkdir -p "$path" 2>/dev/null; fi ;;
+      esac
+    done < "$fl"
+    # A 目录倒序 rmdir：子目录/子文件已处理完；非空 rmdir 失败则保留（不误删）
+    nl=$(wc -l < "$fl" 2>/dev/null | tr -d ' ')
+    while [ "${nl:-0}" -gt 0 ]; do
+      line=$(sed -n "${nl}p" "$fl" 2>/dev/null)
+      nl=$((nl - 1))
+      [ -n "$line" ] || continue
+      [ "${line%% *}" = "A" ] || continue
+      p2=${line#* }
+      if [ -d "$p2" ] && [ ! -L "$p2" ]; then rmdir "$p2" 2>/dev/null; fi
+    done
+    rm -f "$fl"
+    rm -rf "$SM/backup/$id"
   fi
   had=0
   [ -f "$SM_RULES/$id.map" ] && had=1
@@ -795,6 +924,7 @@ sm_cmd() {
   case "$1" in
     init)   sm_init ;;
     so)     sm_so "$2" ;;
+    so-stdin) sm_so_stdin "$2" ;;
     bin)    sm_bin ;;
     on)     sm_on ;;
     off)    sm_off ;;
@@ -809,7 +939,7 @@ sm_cmd() {
     status) sm_status ;;
     test)   sm_test ;;
     has)    sm_has "$2" ;;
-    *)      die "usage: shimmount.sh <so|bin|on|off|install|restore|purge|migrate|add|del|has|merge|env|status|test> ..." ;;
+    *)      die "usage: shimmount.sh <so|so-stdin|bin|on|off|install|restore|purge|migrate|add|del|has|merge|env|status|test> ..." ;;
   esac
 }
 resolve_payload() {

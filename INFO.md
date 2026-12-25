@@ -5,14 +5,14 @@
 | **项目名** | ShimMount |
 | **仓库** | https://github.com/bufanchen121101/ShimMount |
 | **作者** | bufanchen121101 |
-| **版本** | 0.1.0 (2026-12-16) |
+| **版本** | 0.2.0 (2026-12-26) |
 | **状态** | 实验性 / 原型（设备实跑通过，已知多个 bug 待修） |
 | **许可证** | GNU General Public License v3.0（GPL-3.0），见 LICENSE |
 | **平台** | Android 13 (SDK 33)，arm64-v8a |
 | **执行身份** | uid 2000 (shell)，无 root / 无内核 mount / 无 FUSE / 无 userns |
 | **验证设备** | vivo V2272A（Android 13, kernel 5.4.281-qgki） |
 | **上游集成** | Axter（AxManager 分支）的 ShimMount 引擎 |
-| **主要入口** | `shimmount`（引擎脚本）、`src/axm_map.c`（LD_PRELOAD 注入库源码） |
+| **主要入口** | `shimmount`（引擎脚本）、`linkmount`（v5 数值账本引擎）、`src/axm_map.c`（LD_PRELOAD 注入库源码） |
 | **运行时路径** | `/data/user_de/0/com.android.shell/axeron/linkmount/…`（可用 `AXM_BASE` 覆盖） |
 
 ## 能力一览（当前源码状态）
@@ -36,6 +36,9 @@
 | `shimmount` | 引擎脚本（`sm_bin` 生成的 `cmd` 包装器、`sm_add/sm_merge/sm_del` 等） |
 | `src/axm_map.c` | `libaxmmap.so` 源码：LD_PRELOAD、`AXM_MAP` 规则、50+ libc hook、多槽缓冲 |
 | `integration/functions.sh` | Axter 安装流程里设置注入环境的部分（参考） |
+| `linkmount` | LinkMount v5 引擎（数值账本 / 自动规则 / cmd 包装器） |
+| `docs/linkmount.md` | LinkMount v4/v5：账本格式、自动规则、命令层、限制 |
+| `docs/module-format.md` | 模块包格式、规则来源（manifest/binder/auto）、注入环境 |
 | `docs/settings-default-column.md` | settings `default` 列机制 + 实测记录 + 边界 |
 | `docs/vfs-mapping.md` | 文件操作的 VFS 映射说明 |
 | `docs/file-snapshot.md` | 文件「真写+备份」备选方案（要全局生效时） |

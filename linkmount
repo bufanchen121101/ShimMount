@@ -1,0 +1,656 @@
+#!/system/bin/sh
+# linkmount - Axter LinkMount engine (ledger v5: symlink + auto rules + cmd wrapper)
+#
+# 极简方案：只做「符号链接替换 + 数值账本」。
+# 【v5 · 1.6.0】把 ShimMount 的规则来源与命令层借过来，无 manifest 的普通模块也能挂：
+#   - lm_auto_rules：扫 <模块>/*.sh 里的 /storage 路径（/sdcard、/data/media/0 归一化），
+#     结果写 <模块>/.lm_auto.map → $STATE/<id>.auto（第 4 列 auto 标记）；
+#   - auto 条目「只登记」：不建链、不备份，账本行恒为 0|f|<dst>|，卸载 rm -rf 清干净；
+#   - lm_bin：$BASE/bin/cmd 包装器，模块进程 settings/pm 写操作先记原值进账本再真写；
+#   - 开关标记 $BASE/enabled（on/off）：Igniter 只在它存在时注入 PATH/AXM_ID。
+# 账本 $STATE/<id>.ledger 每行：
+#   <flag>|<kind>|<key>|<value>
+#   flag=1 卸载时恢复（原本存在：文件从 <key>.axmorig 搬回；settings 写回 value）
+#   flag=0 卸载时不恢复（原本不存在：删链接 / delete 该 key）
+#   kind=f 文件/目录链接，s=settings，p=pm 逆命令（value 是去掉 pm 前缀的命令）
+# 只支持 manifest 的 f/d 两种类型（都走 symlink）；m/c 已移除。
+#
+# 用法: linkmount.sh <init|on|off|pack|unpack|mount|unmount|check|list|status|verify|selfcheck|gc>
+
+BASE=${AXM_BASE:-/data/user_de/0/com.android.shell/axeron/linkmount}
+MODS=$BASE/mods
+STATE=$BASE/state
+TRASH=$BASE/trash
+SUF=.axmorig
+# 【兼容旧版 v3】旧版在 /storage/emulated/0/.axm 存了一份账本副本。
+# 新版账本只用 $STATE/<id>.ledger；这个路径只在升级后第一次 check/unmount
+# 时读取旧残留（清完即删），不再写入。
+SD_LEDGER=${AXM_SD:-/storage/emulated/0/.axm}
+# 【v5】命令层（PATH 前置的 cmd 包装器）与开关标记（与 ShimMount 的 enabled 各自独立）
+BIN=$BASE/bin
+ENABLED=$BASE/enabled
+
+AXM_TMPDIR_SAFE=${AXM_TMPDIR:-/data/local/tmp}
+if [ -z "${TMPDIR:-}" ] || [ ! -w "${TMPDIR:-/nonexistent}" ]; then
+  if [ -d "$AXM_TMPDIR_SAFE" ] && [ -w "$AXM_TMPDIR_SAFE" ]; then
+    exec env TMPDIR="$AXM_TMPDIR_SAFE" sh "$0" "$@"
+  fi
+fi
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+put_retry() {
+  i=0
+  while [ $i -lt 3 ]; do
+    /system/bin/settings put "$1" "$2" "$3" < /dev/null >/dev/null 2>&1 && return 0
+    i=$((i+1)); sleep 1
+  done
+  return 1
+}
+
+del_retry() {
+  i=0
+  while [ $i -lt 3 ]; do
+    /system/bin/settings delete "$1" "$2" < /dev/null >/dev/null 2>&1 && return 0
+    i=$((i+1)); sleep 1
+  done
+  return 1
+}
+
+pm_restore() {
+  set -- $1
+  i=0
+  while [ $i -lt 3 ]; do
+    /system/bin/pm "$@" < /dev/null >/dev/null 2>&1 && return 0
+    i=$((i+1)); sleep 1
+  done
+  return 1
+}
+
+init() {
+  mkdir -p "$MODS" "$STATE" "$TRASH" || die "cannot create $BASE"
+  chmod 700 "$BASE" "$MODS" "$STATE" "$TRASH" 2>/dev/null
+  echo "initialized: $BASE"
+}
+
+# ---- v5：自动规则（与 shimmount 的 sm_auto_rules 同一套扫描/归一化） ----
+# 扫 <moduleDir>/*.sh 里的 /storage 可写路径，归一化成 /storage/emulated/0/... 后去重；
+# 结果写 <moduleDir>/.lm_auto.map，每行 `<dst>|<f|d>`。
+# 与 ShimMount 的区别：LinkMount 的 auto 路径只登记进账本（不建 overlay、不建链、不备份）。
+lm_auto_rules() {
+  a_dir=$1; a_cache=$2
+  a_new=$a_cache.new.$$
+  printf '#v1\n' > "$a_new" 2>/dev/null || return 0
+  for a_s in "$a_dir"/*.sh; do
+    [ -f "$a_s" ] || continue
+    grep -oE "/storage/emulated/0/[^[:space:]\"';,)]*|/sdcard/[^[:space:]\"';,)]*|/data/media/0/[^[:space:]\"';,)]*" "$a_s" 2>/dev/null | while read -r a_p; do
+      [ -n "$a_p" ] || continue
+      a_p=${a_p%/}
+      # ① 别名归一化：/sdcard/、/data/media/0/ → /storage/emulated/0/（同一文件只有一条账本）
+      case "$a_p" in
+        /sdcard/*)       a_p=/storage/emulated/0/${a_p#/sdcard/} ;;
+        /data/media/0/*) a_p=/storage/emulated/0/${a_p#/data/media/0/} ;;
+      esac
+      # ② 至少两段（不把 /storage/emulated/0 整个根挂进账本）
+      case "$a_p" in
+        /storage/emulated/0/*/*) : ;;
+        *) continue ;;
+      esac
+      # ③ 含 $ ` * ? { } % 的片段是脚本变量/通配符；| 会破坏账本格式 —— 一律跳过
+      case "$a_p" in
+        *'$'*|*'`'*|*'*'*|*'?'*|*'{'*|*'}'*|*'%'*|*'|'*) continue ;;
+      esac
+      # ④ 像文件（名字带扩展名）/目录：仅用于信息展示
+      case "$(basename "$a_p")" in
+        *.*) a_t=f ;;
+        *)   a_t=d ;;
+      esac
+      printf '%s|%s\n' "$a_p" "$a_t" >> "$a_new"
+    done
+  done
+  { head -n 1 "$a_new"; tail -n +2 "$a_new" 2>/dev/null | sort -u; } > "$a_new.s" 2>/dev/null
+  a_nn=$(grep -c . "$a_new.s" 2>/dev/null); a_nn=${a_nn:-0}
+  a_no=0; [ -f "$a_cache" ] && a_no=$(grep -c . "$a_cache" 2>/dev/null); a_no=${a_no:-0}
+  if [ "$a_nn" -le 1 ] && [ "$a_no" -gt 1 ]; then
+    # 重扫为空 & 旧缓存有路径 → 保留旧缓存（customize.sh 被旧版本删掉的模块）
+    rm -f "$a_new" "$a_new.s"
+  else
+    mv -f "$a_new.s" "$a_cache" 2>/dev/null || rm -f "$a_new.s"
+    rm -f "$a_new"
+  fi
+  return 0
+}
+
+resolve_payload() {
+  MF=$1/mount/manifest
+  [ -f "$MF" ] || MF=$1/manifest
+  [ -f "$MF" ] || MF=/dev/null
+  PROOT=$(dirname "$MF")
+  SF=$1/mount/settings.list
+  [ -f "$SF" ] || SF=$1/settings.list
+  [ -f "$SF" ] || SF=
+  # 【v5】无 manifest：按脚本扫 auto 规则，转成临时伪 manifest $STATE/<id>.auto
+  #   行格式：overlay<rel>|<dst>|<f|d>|auto（第 4 列 auto 标记 → mount 只登记不建链）
+  AUTOF=
+  rp_id=$(basename "$1")
+  case "$rp_id" in ''|.|..|*/*) rp_id= ;; esac
+  if [ -n "$rp_id" ] && [ -d "$1" ]; then
+    if [ "$MF" = "/dev/null" ]; then
+      lm_auto_rules "$1" "$1/.lm_auto.map" 2>/dev/null
+      a_n=0; [ -f "$1/.lm_auto.map" ] && a_n=$(grep -c . "$1/.lm_auto.map" 2>/dev/null); a_n=${a_n:-0}
+      if [ "$a_n" -gt 1 ]; then
+        mkdir -p "$STATE" 2>/dev/null
+        af=$STATE/$rp_id.auto
+        at=$af.tmp.$$
+        : > "$at" 2>/dev/null && {
+          while IFS='|' read -r a_p a_t || [ -n "$a_p" ]; do
+            case "$a_p" in ''|\#*) continue;; esac
+            [ -n "$a_t" ] || a_t=f
+            printf 'overlay%s|%s|%s|auto\n' "$a_p" "$a_p" "$a_t" >> "$at"
+          done < "$1/.lm_auto.map"
+          if [ -s "$at" ]; then mv -f "$at" "$af" 2>/dev/null && AUTOF=$af; else rm -f "$at"; fi
+        }
+      else
+        rm -f "$STATE/$rp_id.auto" 2>/dev/null
+      fi
+    else
+      rm -f "$STATE/$rp_id.auto" 2>/dev/null
+    fi
+  fi
+}
+
+cmd_pack() {
+  id=$1; src=$2
+  [ -n "$id" ] && [ -n "$src" ] || die "usage: linkmount.sh pack <id> <plugin-dir>"
+  dst=$MODS/$id
+  if [ -L "$src" ]; then echo "  skip   $src (already linked)"; return 0; fi
+  if [ ! -d "$src" ]; then
+    if [ -d "$dst" ]; then echo "  skip   $src (already packed)"; return 0; fi
+    die "module dir not found: $src"
+  fi
+  if [ -e "$dst" ]; then
+    mkdir -p "$TRASH" 2>/dev/null
+    mv "$dst" "$TRASH/$id.stale.$(date +%s)" 2>/dev/null || die "cannot move stale target: $dst"
+  fi
+  mkdir -p "$MODS" || die "cannot create $MODS"
+  mv "$src" "$dst" || die "mv failed: $src -> $dst"
+  if ! ln -s "$dst" "$src" 2>/dev/null; then mv "$dst" "$src"; die "symlink failed: $src"; fi
+  mkdir -p "$STATE" 2>/dev/null
+  printf '%s\n' "$src" > "$STATE/$id.pkg"
+  echo "  pack   $src -> $dst"
+}
+
+cmd_unpack() {
+  id=$1; src=$2
+  [ -n "$id" ] && [ -n "$src" ] || die "usage: linkmount.sh unpack <id> <plugin-dir>"
+  dst=$MODS/$id
+  if [ ! -L "$src" ]; then
+    if [ -d "$src" ]; then echo "  skip   $src (not linked)"; return 0; fi
+    if [ -d "$dst" ]; then
+      mv "$dst" "$src" || die "mv failed: $dst -> $src"
+      rm -f "$STATE/$id.pkg"
+      echo "  unpack $src (restored)"
+      return 0
+    fi
+    die "module dir missing: $src"
+  fi
+  [ -d "$dst" ] || die "real dir missing: $dst"
+  rm -f "$src" || die "cannot remove symlink: $src"
+  if ! mv "$dst" "$src"; then ln -s "$dst" "$src" 2>/dev/null; die "mv failed: $dst -> $src"; fi
+  rm -f "$STATE/$id.pkg"
+  echo "  unpack $src"
+}
+
+# ---- v5：命令层包装器（$BASE/bin/cmd） ----
+# 模块进程（Igniter 注入 AXM_ID 且 PATH 前置本目录）里 `settings` / `pm` 最终都会 exec cmd：
+#   - settings put / delete：先读原值记进 $STATE/<id>.ledger 的 s 行（1=原值 / 0=原本不存在），再真写；
+#   - pm disable-user / enable：记原状态 → p 行存「还原用的 pm 命令」，再真写；
+#   - 其余命令、以及没有 AXM_ID 的普通进程：原样 exec 真 cmd，行为不变。
+lm_bin() {
+  mkdir -p "$BIN" || die "cannot create $BIN"
+  {
+    echo '#!/system/bin/sh'
+    echo '# Axter LinkMount cmd wrapper (generated by linkmount.sh, do not edit).'
+    echo '# 仅对模块进程（AXM_ID 非空）生效：settings/pm 写操作先记原值进账本，再原样交给真 cmd。'
+    printf 'BASE=${AXM_BASE:-%s}\n' "'$BASE'"
+    cat <<'AXM_LM_EOF'
+
+STATE="$BASE/state"
+ID=${AXM_ID:-}
+
+norm() { echo "$1" | tr 'A-Z' 'a-z'; }
+
+# 记 settings 原值（每个 ns/key 只记首次）：1=原本有值，0=原本不存在（unmount 时 delete）
+rec_s() {
+  [ -n "$ID" ] || return 0
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  mkdir -p "$STATE" 2>/dev/null
+  lf=$STATE/$ID.ledger
+  grep -qF "|s|$1/$2|" "$lf" 2>/dev/null && return 0
+  old=$(/system/bin/cmd settings get "$1" "$2" 2>/dev/null) || return 0
+  # 未设置的 key，`cmd settings get` 会返回白字 null（或空串，视版本）→ 记 0 行（unmount 时 delete）
+  if [ -z "$old" ] || [ "$old" = "null" ]; then
+    printf '0|s|%s/%s|\n' "$1" "$2" >> "$lf"
+  else
+    printf '1|s|%s/%s|%s\n' "$1" "$2" "$old" >> "$lf"
+  fi
+  return 0
+}
+
+# 记 pm 原状态（每个包只记首次）：p 行存「卸载时还原用的 pm 命令」
+rec_pm() {
+  [ -n "$ID" ] || return 0
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  mkdir -p "$STATE" 2>/dev/null
+  lf=$STATE/$ID.ledger
+  grep -qF "|p|$1|" "$lf" 2>/dev/null && return 0
+  dis=0
+  /system/bin/cmd package list packages -d 2>/dev/null | grep -qx "package:$1" && dis=1
+  if [ "$2" = "enable" ]; then
+    # 原本是禁用态 → 卸载时再禁用回去
+    [ "$dis" = "1" ] && printf '1|p|%s|disable-user --user 0 %s\n' "$1" "$1" >> "$lf"
+  else
+    # 原本不是禁用态 → 卸载时重新启用
+    [ "$dis" = "1" ] || printf '1|p|%s|enable --user 0 %s\n' "$1" "$1" >> "$lf"
+  fi
+  return 0
+}
+
+if [ -n "$ID" ]; then
+  case "$1" in
+  settings)
+    sub=$(norm "$2")
+    case "$sub" in
+      put|delete)
+        [ -n "$3" ] && [ -n "$4" ] && rec_s "$3" "$4" ;;
+    esac
+    ;;
+  package|pm)
+    sub=$(norm "$2")
+    case "$sub" in
+      disable-user|disable|enable)
+        p=
+        skip=
+        i=0
+        for a in "$@"; do
+          i=$((i+1))
+          [ $i -le 2 ] && continue
+          if [ -n "$skip" ]; then skip=; continue; fi
+          case "$a" in
+            --user)   skip=1 ;;
+            --user=*) : ;;
+            -*)       : ;;
+            *)        [ -z "$p" ] && p=$a ;;
+          esac
+        done
+        [ -n "$p" ] && rec_pm "$p" "$sub"
+        ;;
+    esac
+    ;;
+  esac
+fi
+
+exec /system/bin/cmd "$@"
+AXM_LM_EOF
+  } > "$BIN/cmd.tmp" || die "write failed: $BIN/cmd"
+  mv -f "$BIN/cmd.tmp" "$BIN/cmd" || die "move failed: $BIN/cmd"
+  chmod 755 "$BIN/cmd" 2>/dev/null
+  echo "bin: $BIN/cmd"
+}
+
+# 开关：落/删 $BASE/enabled（Igniter 只在标记存在时给模块注入 PATH/AXM_ID）
+cmd_on() {
+  mkdir -p "$BASE" "$STATE" 2>/dev/null
+  : > "$ENABLED" || die "cannot create $ENABLED"
+  lm_bin >/dev/null 2>&1 || die "cannot write $BIN/cmd"
+  echo "on"
+}
+
+cmd_off() {
+  rm -f "$ENABLED" 2>/dev/null
+  rm -rf "$BIN" 2>/dev/null
+  echo "off"
+}
+
+cmd_mount() {
+  id=$1; [ -n "$id" ] || die "usage: linkmount.sh mount <id>"
+  m=$MODS/$id
+  resolve_payload "$m"
+  [ "$MF" != "/dev/null" ] || [ -n "$SF" ] || [ -n "$AUTOF" ] || die "no manifest: $m"
+  L=$STATE/$id.ledger
+  if [ -f "$L" ]; then echo "  skip   already mounted"; return 0; fi
+  mkdir -p "$STATE" 2>/dev/null
+  # 【v5】命令层包装器：模块进程 settings/pm 写操作记原值到本模块账本
+  lm_bin >/dev/null 2>&1 || true
+  tmp="$STATE/$id.ledger.tmp.$$"
+  : > "$tmp" || die "cannot write ledger"
+  ok=0; fail=0
+
+  if [ "$MF" != "/dev/null" ]; then
+    while IFS='|' read -r rel dst typ || [ -n "$rel" ]; do
+      case "$rel" in ''|\#*) continue;; esac
+      [ -n "$dst" ] || continue
+      src="$PROOT/$rel"
+      if [ ! -e "$src" ] && [ ! -L "$src" ]; then echo "  FAIL   missing src $src"; fail=$((fail+1)); continue; fi
+      # 【v5】已存在的链接不能直接 skip：没有账本记录的话卸载时删不掉 → 记 0|f|dst 登记
+      if [ -L "$dst" ]; then
+        printf '0|f|%s|\n' "$dst" >> "$tmp"
+        echo "  track  $dst (existing link)"
+        ok=$((ok+1))
+        continue
+      fi
+      f=0
+      if [ -e "$dst" ]; then
+        mv "$dst" "$dst$SUF" || { echo "  FAIL   backup $dst"; fail=$((fail+1)); continue; }
+        f=1
+      fi
+      if ln -s "$src" "$dst" 2>/dev/null; then
+        printf '%s|f|%s|\n' "$f" "$dst" >> "$tmp"
+        echo "  link   $dst (was $f)"
+        ok=$((ok+1))
+      else
+        [ "$f" = 1 ] && mv "$dst$SUF" "$dst"
+        echo "  FAIL   link $dst"; fail=$((fail+1))
+      fi
+    done < "$MF"
+  fi
+
+  if [ -n "$SF" ]; then
+    while read -r k v || [ -n "$k" ]; do
+      case "$k" in ''|\#*) continue;; esac
+      ns=${k%%/*}; key=${k#*/}
+      cur=$(/system/bin/settings get "$ns" "$key" < /dev/null 2>/dev/null)
+      [ -z "$cur" ] && cur=null
+      if [ "$cur" = "null" ]; then
+        printf '0|s|%s/%s|\n' "$ns" "$key" >> "$tmp"
+      else
+        printf '1|s|%s/%s|%s\n' "$ns" "$key" "$cur" >> "$tmp"
+      fi
+      if put_retry "$ns" "$key" "$v"; then
+        echo "  set    $ns/$key = $v (was $cur)"; ok=$((ok+1))
+      else
+        echo "  FAIL   settings $ns/$key"; fail=$((fail+1))
+      fi
+    done < "$SF"
+  fi
+
+  # 【v5 · 1.6.0】auto 条目（脚本扫出来的 /storage 路径）：只登记，不建链、不预建、不备份。
+  # 账本恒为 0|f|<dst>| → 卸载时 rm -rf 清干净（模块自己写的就是真实路径）。
+  if [ -n "$AUTOF" ]; then
+    while IFS='|' read -r a_rel a_dst a_typ a_tag || [ -n "$a_rel" ]; do
+      [ -n "$a_dst" ] || continue
+      printf '0|f|%s|\n' "$a_dst" >> "$tmp"
+      echo "  track  $a_dst (auto)"
+      ok=$((ok+1))
+    done < "$AUTOF"
+  fi
+
+  if [ $ok -gt 0 ]; then
+    mv "$tmp" "$L" || cp "$tmp" "$L" || die "cannot save ledger"
+    echo "[mount] done: $ok ok, $fail failed"
+  else
+    rm -f "$tmp"
+    echo "[mount] done: 0 ok, $fail failed"
+  fi
+  [ $fail -gt 0 ] && return 1
+  return 0
+}
+
+# ---- 旧版（v3）账本兼容：升级后第一次 check/unmount 时清理旧残留 ----
+# 旧版账本：$STATE/<id>.settings|.pm|.mounted、<模块>/.orig(.pm)、$SD_LEDGER/<id>.settings|.pm
+legacy_has() {
+  id=$1; m=$MODS/$id
+  [ -f "$STATE/$id.settings" ] && return 0
+  [ -f "$STATE/$id.pm" ] && return 0
+  [ -f "$STATE/$id.mounted" ] && return 0
+  [ -f "$m/.orig" ] && return 0
+  [ -f "$m/.orig.pm" ] && return 0
+  if [ -d "$SD_LEDGER" ]; then
+    for f in "$SD_LEDGER/$id".*; do [ -e "$f" ] && return 0; done
+  fi
+  return 1
+}
+
+# 旧版账本还原（按旧格式）：settings 行 `ns/key=原值|模块值`；pm 行 `键|逆命令`；
+# 文件按旧 manifest 走：m 型先 rm -rf 目标再搬回、其余删链接后搬回 .axmorig。
+# 全部成功才删旧账本；有失败保留（下次再试）。
+legacy_unmount() {
+  id=$1; m=$MODS/$id
+  resolve_payload "$m"
+  bad=0
+
+  sf=$STATE/$id.settings
+  [ -f "$sf" ] || sf=$m/.orig
+  [ -f "$sf" ] || sf=$SD_LEDGER/$id.settings
+  if [ -f "$sf" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in ''|\#*) continue;; esac
+      k=${line%%=*}
+      val=${line#*=}
+      cur=${val%%\|*}
+      ns=${k%%/*}; key=${k#*/}
+      if [ -z "$cur" ] || [ "$cur" = "null" ]; then
+        if del_retry "$ns" "$key"; then echo "  unset  $ns/$key"; else bad=$((bad+1)); echo "  FAIL   unset $ns/$key"; fi
+      else
+        if put_retry "$ns" "$key" "$cur"; then echo "  reset  $ns/$key = $cur"; else bad=$((bad+1)); echo "  FAIL   reset $ns/$key"; fi
+      fi
+    done < "$sf"
+  fi
+
+  pf=$STATE/$id.pm
+  [ -f "$pf" ] || pf=$m/.orig.pm
+  [ -f "$pf" ] || pf=$SD_LEDGER/$id.pm
+  if [ -f "$pf" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in ''|\#*) continue;; esac
+      c=${line#*\|}
+      [ "$c" != "$line" ] || continue
+      if pm_restore "$c"; then echo "  pm-reset $c"; else bad=$((bad+1)); echo "  FAIL   pm-reset $c"; fi
+    done < "$pf"
+  fi
+
+  if [ "$MF" != "/dev/null" ]; then
+    while IFS='|' read -r rel dst typ || [ -n "$rel" ]; do
+      case "$rel" in ''|\#*) continue;; esac
+      [ -n "$dst" ] || continue
+      case "$typ" in
+        m)
+          # 旧「合并挂载」：目标是装着链接的目录 → 整个删掉再把原目录搬回来
+          if [ -e "$dst$SUF" ]; then
+            rm -rf "$dst" 2>/dev/null
+            mv "$dst$SUF" "$dst" && echo "  restore $dst"
+          else
+            echo "  clean   $dst"
+          fi ;;
+        *)
+          # f/d/c：删链接（旧版 f 可能是硬链接，删不掉也不影响原文件），有备份就搬回
+          [ -L "$dst" ] && rm -f "$dst"
+          if [ -e "$dst$SUF" ]; then
+            mv "$dst$SUF" "$dst" && echo "  restore $dst"
+          else
+            echo "  clean   $dst"
+          fi ;;
+      esac
+      [ -e "$dst$SUF" ] && { echo "  FAIL   backup left $dst$SUF"; bad=$((bad+1)); }
+    done < "$MF"
+  fi
+
+  rm -rf "$BASE/runtime/$id" 2>/dev/null
+  if [ "$bad" -eq 0 ]; then
+    rm -f "$STATE/$id.settings" "$STATE/$id.pm" "$STATE/$id.mounted" \
+      "$m/.orig" "$m/.orig.pm" "$SD_LEDGER/$id.settings" "$SD_LEDGER/$id.pm" \
+      "$STATE/$id.auto" 2>/dev/null
+    echo "[unmount] legacy ledger cleaned ($id)"
+    return 0
+  fi
+  echo "[unmount] legacy ledger kept: $bad failure(s) ($id)"
+  return 1
+}
+
+cmd_unmount() {
+  id=$1; [ -n "$id" ] || die "usage: linkmount.sh unmount <id>"
+  L=$STATE/$id.ledger
+  if [ ! -f "$L" ]; then
+    # 【兼容 v3】没有 v4 账本、但旧版账本还在 → 走旧版还原，别当「已经干净」
+    if legacy_has "$id"; then legacy_unmount "$id"; return $?; fi
+    echo "  clean   (no ledger)"; return 0
+  fi
+  tmp="$L.tmp.$$"
+  : > "$tmp" || die "cannot write ledger tmp"
+  bad=0
+  while IFS='|' read -r flag kind key val || [ -n "$flag" ]; do
+    [ -n "$flag" ] || continue
+    okline=0
+    case "$kind" in
+      f)
+        if [ "$flag" = "1" ]; then
+          [ -L "$key" ] && rm -f "$key"
+          if [ -e "$key$SUF" ] || [ -L "$key$SUF" ]; then
+            mv "$key$SUF" "$key" && okline=1
+          else
+            echo "  FAIL   missing backup $key$SUF"
+          fi
+        else
+          # 【v5】flag0：manifest 新链接只删链接（rm -rf 对链接不跟随）；
+          # auto 条目连模块自己写的文件/目录一起删干净。
+          rm -rf "$key" 2>/dev/null
+          okline=1
+        fi
+        [ "$okline" = 1 ] && echo "  restore $key" || bad=$((bad+1))
+        ;;
+      s)
+        ns=${key%%/*}; kk=${key#*/}
+        if [ "$flag" = "1" ]; then
+          if put_retry "$ns" "$kk" "$val"; then echo "  reset  $key = $val"; okline=1; else echo "  FAIL   reset $key"; fi
+        else
+          if del_retry "$ns" "$kk"; then echo "  unset  $key"; okline=1; else echo "  FAIL   unset $key"; fi
+        fi
+        [ "$okline" = 1 ] || bad=$((bad+1))
+        ;;
+      p)
+        if [ "$flag" = "0" ]; then okline=1
+        elif [ -n "$val" ] && pm_restore "$val"; then echo "  pm-reset $val"; okline=1
+        else echo "  FAIL   pm-reset $val"; fi
+        [ "$okline" = 1 ] || bad=$((bad+1))
+        ;;
+      *)
+        bad=$((bad+1))
+        ;;
+    esac
+    [ "$okline" = 1 ] || printf '%s|%s|%s|%s\n' "$flag" "$kind" "$key" "$val" >> "$tmp"
+  done < "$L"
+  if [ $bad -eq 0 ]; then
+    rm -f "$L" "$tmp" "$STATE/$id.auto"
+    echo "[unmount] done"
+    return 0
+  fi
+  mv "$tmp" "$L"
+  echo "[unmount] done with $bad failure(s), ledger kept"
+  return 1
+}
+
+cmd_list() {
+  echo "modules:"
+  for d in "$MODS"/*; do
+    [ -d "$d" ] || continue
+    resolve_payload "$d"
+    if [ "$MF" != "/dev/null" ] || [ -n "$SF" ] || [ -n "$AUTOF" ]; then echo "  $(basename "$d")"; fi
+  done
+}
+
+cmd_status() {
+  echo "mounted modules:"
+  found=0
+  for f in "$STATE"/*.ledger; do [ -f "$f" ] || continue; found=1; echo "  $(basename "$f" .ledger)"; done
+  [ $found -eq 0 ] && echo "  (none)"
+  echo "packed modules:"
+  found=0
+  for f in "$STATE"/*.pkg; do [ -f "$f" ] || continue; found=1; echo "  $(basename "$f" .pkg)"; done
+  [ $found -eq 0 ] && echo "  (none)"
+}
+
+cmd_verify() {
+  id=$1; [ -n "$id" ] || die "usage: linkmount.sh verify <id>"
+  m=$MODS/$id
+  resolve_payload "$m"
+  [ "$MF" != "/dev/null" ] || [ -n "$SF" ] || [ -n "$AUTOF" ] || die "no manifest: $m"
+  bad=0
+  # 【v5】auto 条目只进账本（不建链、不备份、不要求 src 存在）→ 不参与 verify
+  if [ "$MF" != "/dev/null" ]; then
+    while IFS='|' read -r rel dst typ || [ -n "$rel" ]; do
+      case "$rel" in ''|\#*) continue;; esac
+      [ -n "$dst" ] || continue
+      src="$PROOT/$rel"
+      [ -e "$src" ] || [ -L "$src" ] || { echo "  MISSING src  $src"; bad=$((bad+1)); continue; }
+      dd=$(dirname "$dst")
+      probe="$dd"
+      while [ ! -d "$probe" ]; do probe=$(dirname "$probe"); [ "$probe" = "/" ] && break; done
+      [ -w "$probe" ] || { echo "  NOWRITE dir  $probe"; bad=$((bad+1)); continue; }
+      pp="$probe/.axmprobe.$$"
+      if ln -s /dev/null "$pp" 2>/dev/null; then rm -f "$pp"; else echo "  NOLINK  $dd"; bad=$((bad+1)); fi
+      [ -e "$dst$SUF" ] && { echo "  CONFLICT backup $dst$SUF"; bad=$((bad+1)); }
+    done < "$MF"
+  fi
+  echo "[verify] done: $bad problem(s)"
+  [ $bad -eq 0 ]
+}
+
+cmd_selfcheck() {
+  id=$1; [ -n "$id" ] || die "usage: linkmount.sh selfcheck <id>"
+  L=$STATE/$id.ledger
+  [ -f "$L" ] || { echo "  NO-LEDGER"; return 1; }
+  ok=0; drift=0
+  while IFS='|' read -r flag kind key val || [ -n "$flag" ]; do
+    [ "$kind" = "s" ] || continue
+    ns=${key%%/*}; kk=${key#*/}
+    cur=$(/system/bin/settings get "$ns" "$kk" < /dev/null 2>/dev/null); [ -z "$cur" ] && cur=null
+    if [ "$flag" = "1" ]; then
+      if [ "$cur" != "$val" ]; then ok=$((ok+1)); else drift=$((drift+1)); echo "  DRIFT  $key now=$cur want!= $val"; fi
+    else
+      if [ "$cur" != "null" ]; then ok=$((ok+1)); else drift=$((drift+1)); echo "  DRIFT  $key now=null want!= null"; fi
+    fi
+  done < "$L"
+  echo "  entries ok=$ok drift=$drift"
+  [ $drift -eq 0 ]
+}
+
+cmd_gc() {
+  echo "[gc] scanning $BASE"
+  for f in $(find "$BASE" -name "*$SUF" 2>/dev/null); do
+    dst=${f%$SUF}
+    [ -f "$dst" ] && continue
+    [ -L "$dst" ] || [ -e "$dst" ] || { mv "$f" "$dst" 2>/dev/null && echo "  restored $dst"; }
+  done
+  echo "[gc] done"
+}
+
+cmd_check() {
+  id=$1; [ -n "$id" ] || die "usage: linkmount.sh check <id>"
+  m=$MODS/$id
+  resolve_payload "$m"
+  if [ -d "$m" ]; then echo "PACKED"; else echo "UNPACKED"; fi
+  if [ -f "$STATE/$id.ledger" ]; then echo "MOUNTED"; echo "LEDGER"
+  elif legacy_has "$id"; then
+    # 【兼容 v3】旧账本还在 → 也要报 LEDGER，防止 App 以为「干净」而不去还原
+    echo "LEDGER"
+  else echo "IDLE"; fi
+  if [ "$MF" != "/dev/null" ] || [ -n "$SF" ] || [ -n "$AUTOF" ]; then echo "HAS_PAYLOAD"; else echo "NO_PAYLOAD"; fi
+  return 0
+}
+
+case "$1" in
+  init) init ;;
+  on) cmd_on ;;
+  off) cmd_off ;;
+  pack) cmd_pack "$2" "$3" ;;
+  unpack) cmd_unpack "$2" "$3" ;;
+  mount) cmd_mount "$2" ;;
+  unmount) cmd_unmount "$2" ;;
+  list) cmd_list ;;
+  status) cmd_status ;;
+  verify) cmd_verify "$2" ;;
+  selfcheck) cmd_selfcheck "$2" ;;
+  gc) cmd_gc ;;
+  check) cmd_check "$2" ;;
+  *) echo "usage: linkmount.sh <init|on|off|pack|unpack|mount|unmount|list|status|verify|selfcheck|gc|check>" ;;
+esac
